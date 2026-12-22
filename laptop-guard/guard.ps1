@@ -1,5 +1,6 @@
 ﻿# 노트북 지킴이: 화면을 잠그지 않고, 누가 마우스나 키보드를 만지면 휴대폰 알림과 사이렌으로 경고한다.
 # 끄는 방법: 작은 창에 시작할 때 정한 비밀번호를 입력한다.
+# 휴대폰 알림의 버튼으로 사이렌 끄기 / 감시 멈춤 / 감시 다시 시작을 할 수 있다.
 param(
     [int]$ArmSeconds   = 10,   # 시작 후 감시까지 대기 시간(자리를 뜰 시간)
     [int]$GraceSeconds = 10,   # 만진 뒤 사이렌까지 여유 시간(본인이 비밀번호를 입력할 시간)
@@ -8,11 +9,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::DefaultConnectionLimit = 10
+$script:server = 'https://ntfy.sh'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
 public static class Guard {
     [StructLayout(LayoutKind.Sequential)]
     struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
@@ -34,6 +42,48 @@ public static class Guard {
         for (int i = 0; i < 50; i++) {
             keybd_event(0xAF, 0, 0, UIntPtr.Zero);
             keybd_event(0xAF, 0, 2, UIntPtr.Zero);
+        }
+    }
+}
+
+// 휴대폰 버튼이 보낸 명령을 받는다. 연결이 끊기면 다시 잇고, 그사이 온 명령도 한 번씩만 처리한다.
+public static class Remote {
+    static readonly Queue<string> queue = new Queue<string>();
+    static readonly HashSet<string> seen = new HashSet<string>();
+
+    public static void Start(string url) {
+        Thread t = new Thread(delegate() { Listen(url); });
+        t.IsBackground = true;
+        t.Start();
+    }
+    public static string Next() {
+        lock (queue) { return queue.Count > 0 ? queue.Dequeue() : null; }
+    }
+    static string Field(string line, string pattern) {
+        Match m = Regex.Match(line, pattern);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+    static void Listen(string url) {
+        string since = null;
+        while (true) {
+            try {
+                HttpWebRequest q = (HttpWebRequest)WebRequest.Create(url + "/json" + (since == null ? "" : "?since=" + since));
+                q.Timeout = 15000;
+                q.ReadWriteTimeout = 120000;   // 서버가 약 45초마다 연결 확인 신호를 보낸다
+                using (WebResponse a = q.GetResponse())
+                using (StreamReader r = new StreamReader(a.GetResponseStream())) {
+                    string line;
+                    while ((line = r.ReadLine()) != null) {
+                        string time = Field(line, "\"time\":(\\d+)");
+                        if (time != null) since = time;
+                        if (Field(line, "\"event\":\"(message)\"") == null) continue;
+                        string id = Field(line, "\"id\":\"([^\"]+)\"");
+                        string cmd = Field(line, "\"message\":\"(siren_off|pause|resume)\"");
+                        if (id != null && cmd != null && seen.Add(id)) lock (queue) { queue.Enqueue(cmd); }
+                    }
+                }
+            } catch (Exception) { }
+            Thread.Sleep(5000);
         }
     }
 }
@@ -59,25 +109,31 @@ function New-SirenStream {
     return ,$ms
 }
 
-function Get-AlertBody([string]$Message, [int]$Priority) {
-    $json = @{ topic = $script:topic; title = '노트북 지킴이'; message = $Message; priority = $Priority } | ConvertTo-Json
+function Get-AlertBody([string]$Message, [int]$Priority, [bool]$Buttons = $false) {
+    $data = @{ topic = $script:topic; title = '노트북 지킴이'; message = $Message; priority = $Priority }
+    if ($Buttons) {
+        $data.actions = @(foreach ($b in @('사이렌 끄기', 'siren_off'), @('감시 멈춤', 'pause'), @('감시 다시 시작', 'resume')) {
+            @{ action = 'http'; label = $b[0]; url = "$script:server/$script:control"; method = 'POST'; body = $b[1] }
+        })
+    }
+    $json = $data | ConvertTo-Json -Depth 5
     return ,[Text.Encoding]::UTF8.GetBytes($json)
 }
 
 # 결과를 기다리는 전송(시험, 종료 알림)
 function Send-Alert([string]$Message, [int]$Priority) {
     try {
-        Invoke-RestMethod -Uri 'https://ntfy.sh/' -Method Post -ContentType 'application/json; charset=utf-8' `
+        Invoke-RestMethod -Uri "$script:server/" -Method Post -ContentType 'application/json; charset=utf-8' `
             -Body (Get-AlertBody $Message $Priority) -TimeoutSec 5 | Out-Null
         return $true
     } catch { return $false }
 }
 
-# 기다리지 않는 전송(감시 중에 창과 사이렌이 멈추지 않게)
+# 기다리지 않는 전송(감시 중에 창과 사이렌이 멈추지 않게). 조작 버튼이 붙는다.
 function Send-AlertAsync([string]$Message, [int]$Priority) {
     $wc = New-Object Net.WebClient
     $wc.Headers.Add('Content-Type', 'application/json; charset=utf-8')
-    $null = $wc.UploadDataTaskAsync('https://ntfy.sh/', 'POST', (Get-AlertBody $Message $Priority))
+    $null = $wc.UploadDataTaskAsync("$script:server/", 'POST', (Get-AlertBody $Message $Priority $true))
 }
 
 # 감시 상태를 한 단계 진행하고, 할 일(detected / siren / stop)을 돌려준다.
@@ -106,6 +162,22 @@ function Step-Guard($s, [datetime]$Now, [uint32]$LastInput) {
     }
 }
 
+# 휴대폰 명령을 상태에 반영하고, 휴대폰에 돌려줄 답을 반환한다.
+function Invoke-GuardCommand($s, [datetime]$Now, [string]$Command) {
+    if ($Command -eq 'pause') {
+        $s.Mode = 'paused'
+        return '감시를 멈췄어요. 노트북을 만져도 울리지 않아요.'
+    }
+    if ($Command -eq 'resume') {
+        if ($s.Mode -ne 'paused') { return '이미 감시 중이에요.' }
+        $s.Mode = 'arming'; $s.Until = $Now.AddSeconds($ArmSeconds)
+        return "$ArmSeconds 초 뒤부터 다시 감시해요."
+    }
+    if ($s.Mode -ne 'siren' -and $s.Mode -ne 'grace') { return '지금은 사이렌이 울리고 있지 않아요.' }
+    $s.Mode = 'arming'; $s.Until = $Now.AddSeconds($ArmSeconds)
+    return "사이렌을 껐어요. $ArmSeconds 초 뒤부터 다시 감시해요."
+}
+
 function Add-Control($Form, [string]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text) {
     $c = New-Object "System.Windows.Forms.$Type"
     $c.SetBounds($X, $Y, $W, $H)
@@ -127,13 +199,17 @@ function New-Window([string]$Title, [int]$W, [int]$H) {
 }
 
 try {
-    # 알림 주소(주제)는 처음 실행할 때 무작위로 만들어 저장한다. 아는 사람은 누구나 볼 수 있으니 공유 금지.
-    $topicFile = Join-Path $PSScriptRoot 'topic.txt'
-    if (Test-Path $topicFile) {
-        $script:topic = (Get-Content $topicFile -Raw).Trim()
-    } else {
-        $script:topic = 'guard-' + [Guid]::NewGuid().ToString('N').Substring(0, 20)
-        Set-Content -Path $topicFile -Value $script:topic -Encoding ASCII
+    # 알림 주소(topic)와 명령 주소(control)는 처음 실행할 때 무작위로 만들어 저장한다.
+    # 아는 사람은 누구나 알림을 보거나 감시를 끌 수 있으니 공유 금지.
+    foreach ($name in 'topic', 'control') {
+        $file = Join-Path $PSScriptRoot "$name.txt"
+        if (Test-Path $file) {
+            $value = (Get-Content $file -Raw).Trim()
+        } else {
+            $value = 'guard-' + [Guid]::NewGuid().ToString('N').Substring(0, 20)
+            Set-Content -Path $file -Value $value -Encoding ASCII
+        }
+        Set-Variable -Name $name -Value $value -Scope Script
     }
 
     # ---- 시작 창 ----
@@ -193,6 +269,13 @@ try {
     $timer.Interval = 200
     $timer.Add_Tick({
         $now = Get-Date
+        while ($command = [Remote]::Next()) {
+            $reply = Invoke-GuardCommand $script:state $now $command
+            if ($script:state.Mode -ne 'siren') { $player.Stop() }
+            if ($script:state.Mode -eq 'paused') { $status.Text = '감시를 잠시 멈췄습니다.' }
+            elseif ($script:state.Mode -eq 'arming') { $status.Text = '곧 감시를 시작합니다. 자리를 떠나세요.' }
+            Send-AlertAsync $reply 3
+        }
         $before = $script:state.Mode
         $action = Step-Guard $script:state $now ([Guard]::LastInput())
         if ($action -eq 'detected') {
@@ -216,7 +299,9 @@ try {
 
     try {
         [Guard]::KeepAwake($true)
+        [Remote]::Start("$script:server/$script:control")
         $timer.Start()
+        Send-AlertAsync '감시를 시작했어요. 아래 버튼으로 조작할 수 있어요.' 3
         $null = $guardForm.ShowDialog()
     } finally {
         $timer.Stop()
