@@ -213,7 +213,7 @@ try {
     }
 
     # ---- 시작 창 ----
-    $setup = New-Window '노트북 지킴이' 400 275
+    $setup = New-Window '노트북 지킴이' 400 310
     $null = Add-Control $setup 'Label' 15 12 370 22 '휴대폰 ntfy 앱에서 구독할 주제'
     $topicBox = Add-Control $setup 'TextBox' 15 36 370 26 $script:topic
     $topicBox.ReadOnly = $true
@@ -223,7 +223,9 @@ try {
     $pw2 = Add-Control $setup 'TextBox' 205 139 180 26 ''
     $pw1.UseSystemPasswordChar = $true; $pw2.UseSystemPasswordChar = $true
     $info = Add-Control $setup 'Label' 15 175 370 40 "시작하면 $ArmSeconds 초 뒤부터 감시합니다."
-    $startButton = Add-Control $setup 'Button' 15 225 370 36 '감시 시작'
+    $darkBox = Add-Control $setup 'CheckBox' 15 220 370 26 '감시 중 화면을 검게 덮기 (밤에 추천)'
+    $darkBox.Checked = $true
+    $startButton = Add-Control $setup 'Button' 15 258 370 36 '감시 시작'
     $setup.AcceptButton = $startButton
     $testButton.Add_Click({
         if (Send-Alert '시험 알림입니다. 잘 연결됐어요.' 4) { $info.Text = '보냈습니다. 휴대폰에 왔는지 확인하세요.' }
@@ -236,6 +238,7 @@ try {
     })
     if ($setup.ShowDialog() -ne 'OK') { return }
     $script:password = $pw1.Text
+    $script:dark = $darkBox.Checked
     $setup.Dispose()
 
     # ---- 감시 창 ----
@@ -252,6 +255,26 @@ try {
     $pwBox.UseSystemPasswordChar = $true
     $offButton = Add-Control $guardForm 'Button' 205 60 80 30 '끄기'
     $guardForm.AcceptButton = $offButton
+    # 검은 덮개: 모니터마다 한 장. 잠금이 아니라 화면을 가리기만 한다.
+    $covers = @()
+    if ($script:dark) {
+        $guardForm.FormBorderStyle = 'None'
+        foreach ($c in @($guardForm, $status, $pwBox, $offButton)) {
+            $c.BackColor = [System.Drawing.Color]::FromArgb(20, 20, 20)
+            $c.ForeColor = [System.Drawing.Color]::Gray
+        }
+        $offButton.FlatStyle = 'Flat'
+        $covers = @(foreach ($screen in ([System.Windows.Forms.Screen]::AllScreens | Sort-Object Primary -Descending)) {
+            $cover = New-Object System.Windows.Forms.Form
+            $cover.FormBorderStyle = 'None'
+            $cover.StartPosition = 'Manual'
+            $cover.Bounds = $screen.Bounds
+            $cover.BackColor = [System.Drawing.Color]::Black
+            $cover.ShowInTaskbar = $false
+            $cover.TopMost = $true
+            $cover
+        })
+    }
     $guardForm.Add_Shown({ $null = $pwBox.Focus() })
 
     $offButton.Add_Click({
@@ -290,6 +313,11 @@ try {
         } elseif ($before -eq 'arming' -and $script:state.Mode -eq 'watching') {
             $status.Text = '감시 중입니다. 만지지 마세요.'
         }
+        # 검은 화면에서는 감시 중에 비밀번호 창도 숨기고, 누가 만지면 다시 보여 준다
+        if ($script:dark) {
+            $opacity = if ($script:state.Mode -eq 'watching') { 0 } else { 1 }
+            if ($guardForm.Opacity -ne $opacity) { $guardForm.Opacity = $opacity }
+        }
         # 사이렌 중에는 볼륨을 줄이거나 음소거해도 매초 다시 최대로 올린다
         if ($script:state.Mode -eq 'siren' -and $now -ge $script:nextVolume) {
             [Guard]::MaxVolume()
@@ -302,10 +330,13 @@ try {
         [Remote]::Start("$script:server/$script:control")
         $timer.Start()
         Send-AlertAsync '감시를 시작했어요. 아래 버튼으로 조작할 수 있어요.' 3
-        $null = $guardForm.ShowDialog()
+        foreach ($cover in $covers) { $cover.Show() }
+        if ($covers.Count) { $null = $guardForm.ShowDialog($covers[0]) }
+        else { $null = $guardForm.ShowDialog() }
     } finally {
         $timer.Stop()
         $player.Stop()
+        foreach ($cover in $covers) { $cover.Dispose() }
         [Guard]::KeepAwake($false)
     }
     if ($script:unlocked) { $null = Send-Alert "비밀번호를 입력해 감시를 끝냈어요. 감지 횟수: $($script:state.Count)" 3 }
