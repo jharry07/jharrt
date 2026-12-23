@@ -12,6 +12,8 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::DefaultConnectionLimit = 10
 $script:server = 'https://ntfy.sh'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+. (Join-Path $PSScriptRoot 'battery.ps1')
+. (Join-Path $PSScriptRoot 'claude-setup.ps1')
 
 Add-Type -TypeDefinition @'
 using System;
@@ -178,6 +180,16 @@ function Invoke-GuardCommand($s, [datetime]$Now, [string]$Command) {
     return "사이렌을 껐어요. $ArmSeconds 초 뒤부터 다시 감시해요."
 }
 
+# 사진은 별도 프로세스에서 찍는다
+function Start-Camera {
+    $info = New-Object Diagnostics.ProcessStartInfo 'powershell.exe'
+    $info.Arguments = "-NoProfile -MTA -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'camera.ps1')`" -Topic $script:topic"
+    if ($script:sendPhoto) { $info.Arguments += ' -SendPhoto' }
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $null = [Diagnostics.Process]::Start($info)
+}
+
 function Add-Control($Form, [string]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text) {
     $c = New-Object "System.Windows.Forms.$Type"
     $c.SetBounds($X, $Y, $W, $H)
@@ -213,7 +225,7 @@ try {
     }
 
     # ---- 시작 창 ----
-    $setup = New-Window '노트북 지킴이' 400 310
+    $setup = New-Window '노트북 지킴이' 400 394
     $null = Add-Control $setup 'Label' 15 12 370 22 '휴대폰 ntfy 앱에서 구독할 주제'
     $topicBox = Add-Control $setup 'TextBox' 15 36 370 26 $script:topic
     $topicBox.ReadOnly = $true
@@ -225,7 +237,16 @@ try {
     $info = Add-Control $setup 'Label' 15 175 370 40 "시작하면 $ArmSeconds 초 뒤부터 감시합니다."
     $darkBox = Add-Control $setup 'CheckBox' 15 220 370 26 '감시 중 화면을 검게 덮기 (밤에 추천)'
     $darkBox.Checked = $true
-    $startButton = Add-Control $setup 'Button' 15 258 370 36 '감시 시작'
+    $cameraBox = Add-Control $setup 'CheckBox' 15 248 370 26 '만진 사람을 웹캠으로 찍어 노트북에 저장'
+    $cameraBox.Checked = $true
+    $sendBox = Add-Control $setup 'CheckBox' 35 276 350 26 '찍은 사진을 휴대폰으로도 보내기'
+    $claudeBox = Add-Control $setup 'CheckBox' 15 304 370 26 'Claude Code가 멈추면 휴대폰으로 알리기'
+    $claudeBox.Checked = $true
+    $cameraBox.Add_CheckedChanged({
+        $sendBox.Enabled = $cameraBox.Checked
+        if (-not $cameraBox.Checked) { $sendBox.Checked = $false }
+    })
+    $startButton = Add-Control $setup 'Button' 15 342 370 36 '감시 시작'
     $setup.AcceptButton = $startButton
     $testButton.Add_Click({
         if (Send-Alert '시험 알림입니다. 잘 연결됐어요.' 4) { $info.Text = '보냈습니다. 휴대폰에 왔는지 확인하세요.' }
@@ -239,13 +260,30 @@ try {
     if ($setup.ShowDialog() -ne 'OK') { return }
     $script:password = $pw1.Text
     $script:dark = $darkBox.Checked
+    $script:useCamera = $cameraBox.Checked
+    $script:sendPhoto = $sendBox.Checked
+    $useClaude = $claudeBox.Checked
     $setup.Dispose()
+    # 감시하는 동안만 배터리를 80%까지만 충전한다(실패해도 감시는 시작)
+    $batteryNote = if (Set-BatteryLimit $true) { '배터리는 80%까지만 충전해요.' } else { '배터리 80% 설정은 실패했어요.' }
+    # Claude Code 알림은 감시 중에만 켠다(실패해도 감시는 시작)
+    $activeFile = Join-Path $env:LOCALAPPDATA 'laptop-guard-active.txt'
+    $claudeNote = ''
+    if ($useClaude) {
+        try {
+            Register-ClaudeAlert (Join-Path $env:USERPROFILE '.claude\settings.json') (Join-Path $PSScriptRoot 'claude-hook.ps1')
+            Set-Content -Path $activeFile -Value $PID -Encoding ASCII
+            $claudeNote = 'Claude Code가 멈추면 알려 줄게요.'
+        } catch { $claudeNote = 'Claude Code 알림 설정은 실패했어요.' }
+    }
 
     # ---- 감시 창 ----
     $player = New-Object System.Media.SoundPlayer (New-SirenStream)
     $player.Load()
     $script:unlocked = $false
     $script:nextVolume = [datetime]::MinValue
+    $script:nextClaude = [datetime]::MinValue
+    $script:claudeSeen = $false
     $script:state = @{ Mode = 'arming'; Until = (Get-Date).AddSeconds($ArmSeconds); Last = [uint32]0; Count = 0 }
 
     $guardForm = New-Window '노트북 지킴이' 300 110
@@ -305,6 +343,7 @@ try {
             $status.Text = '움직임 감지! 비밀번호를 입력하지 않으면 사이렌이 울립니다.'
             $guardForm.Activate(); $null = $pwBox.Focus()
             Send-AlertAsync "$($now.ToString('HH:mm:ss')) 누군가 노트북을 만졌어요! ($($script:state.Count)번째)" 5
+            if ($script:useCamera) { try { Start-Camera } catch { Send-AlertAsync '카메라를 켜지 못했어요.' 3 } }
         } elseif ($action -eq 'siren') {
             $status.Text = '경고! 주인에게 알림을 보냈습니다.'
             $player.PlayLooping()
@@ -312,6 +351,13 @@ try {
             $player.Stop()
         } elseif ($before -eq 'arming' -and $script:state.Mode -eq 'watching') {
             $status.Text = '감시 중입니다. 만지지 마세요.'
+        }
+        # Claude 프로그램이 통째로 꺼지면 훅이 돌지 않으므로 30초마다 따로 확인한다
+        if ($useClaude -and $now -ge $script:nextClaude) {
+            $script:nextClaude = $now.AddSeconds(30)
+            $running = [bool](Get-Process claude -ErrorAction SilentlyContinue)
+            if ($script:claudeSeen -and -not $running) { Send-AlertAsync 'Claude 프로그램이 꺼졌어요.' 4 }
+            $script:claudeSeen = $running
         }
         # 검은 화면에서는 감시 중에 비밀번호 창도 숨기고, 누가 만지면 다시 보여 준다
         if ($script:dark) {
@@ -329,7 +375,7 @@ try {
         [Guard]::KeepAwake($true)
         [Remote]::Start("$script:server/$script:control")
         $timer.Start()
-        Send-AlertAsync '감시를 시작했어요. 아래 버튼으로 조작할 수 있어요.' 3
+        Send-AlertAsync "감시를 시작했어요. $batteryNote $claudeNote 아래 버튼으로 조작할 수 있어요." 3
         foreach ($cover in $covers) { $cover.Show() }
         if ($covers.Count) { $null = $guardForm.ShowDialog($covers[0]) }
         else { $null = $guardForm.ShowDialog() }
@@ -338,8 +384,12 @@ try {
         $player.Stop()
         foreach ($cover in $covers) { $cover.Dispose() }
         [Guard]::KeepAwake($false)
+        if ($useClaude) { Remove-Item $activeFile -ErrorAction SilentlyContinue }
     }
-    if ($script:unlocked) { $null = Send-Alert "비밀번호를 입력해 감시를 끝냈어요. 감지 횟수: $($script:state.Count)" 3 }
+    if ($script:unlocked) {
+        $batteryNote = if (Set-BatteryLimit $false) { '배터리는 다시 100%까지 충전해요.' } else { '배터리 80% 제한을 풀지 못했어요. My gram에서 꺼 주세요.' }
+        $null = Send-Alert "비밀번호를 입력해 감시를 끝냈어요. 감지 횟수: $($script:state.Count). $batteryNote" 3
+    }
 } catch {
     $null = [System.Windows.Forms.MessageBox]::Show("오류가 나서 감시가 중단됐습니다.`n$($_.Exception.Message)", '노트북 지킴이')
 }
