@@ -184,7 +184,6 @@ function Invoke-GuardCommand($s, [datetime]$Now, [string]$Command) {
 function Start-Camera {
     $info = New-Object Diagnostics.ProcessStartInfo 'powershell.exe'
     $info.Arguments = "-NoProfile -MTA -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'camera.ps1')`" -Topic $script:topic"
-    if ($script:sendPhoto) { $info.Arguments += ' -SendPhoto' }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $null = [Diagnostics.Process]::Start($info)
@@ -225,7 +224,7 @@ try {
     }
 
     # ---- 시작 창 ----
-    $setup = New-Window '노트북 지킴이' 400 394
+    $setup = New-Window '노트북 지킴이' 400 366
     $null = Add-Control $setup 'Label' 15 12 370 22 '휴대폰 ntfy 앱에서 구독할 주제'
     $topicBox = Add-Control $setup 'TextBox' 15 36 370 26 $script:topic
     $topicBox.ReadOnly = $true
@@ -237,16 +236,11 @@ try {
     $info = Add-Control $setup 'Label' 15 175 370 40 "시작하면 $ArmSeconds 초 뒤부터 감시합니다."
     $darkBox = Add-Control $setup 'CheckBox' 15 220 370 26 '감시 중 화면을 검게 덮기 (밤에 추천)'
     $darkBox.Checked = $true
-    $cameraBox = Add-Control $setup 'CheckBox' 15 248 370 26 '만진 사람을 웹캠으로 찍어 노트북에 저장'
+    $cameraBox = Add-Control $setup 'CheckBox' 15 248 370 26 '만진 사람을 웹캠으로 찍어 휴대폰으로 보내기'
     $cameraBox.Checked = $true
-    $sendBox = Add-Control $setup 'CheckBox' 35 276 350 26 '찍은 사진을 휴대폰으로도 보내기'
-    $claudeBox = Add-Control $setup 'CheckBox' 15 304 370 26 'Claude Code가 멈추면 휴대폰으로 알리기'
+    $claudeBox = Add-Control $setup 'CheckBox' 15 276 370 26 'Claude Code가 멈추면 휴대폰으로 알리기'
     $claudeBox.Checked = $true
-    $cameraBox.Add_CheckedChanged({
-        $sendBox.Enabled = $cameraBox.Checked
-        if (-not $cameraBox.Checked) { $sendBox.Checked = $false }
-    })
-    $startButton = Add-Control $setup 'Button' 15 342 370 36 '감시 시작'
+    $startButton = Add-Control $setup 'Button' 15 314 370 36 '감시 시작'
     $setup.AcceptButton = $startButton
     $testButton.Add_Click({
         if (Send-Alert '시험 알림입니다. 잘 연결됐어요.' 4) { $info.Text = '보냈습니다. 휴대폰에 왔는지 확인하세요.' }
@@ -261,7 +255,6 @@ try {
     $script:password = $pw1.Text
     $script:dark = $darkBox.Checked
     $script:useCamera = $cameraBox.Checked
-    $script:sendPhoto = $sendBox.Checked
     $useClaude = $claudeBox.Checked
     $setup.Dispose()
     # 감시하는 동안만 배터리를 80%까지만 충전한다(실패해도 감시는 시작)

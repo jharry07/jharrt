@@ -1,5 +1,6 @@
-﻿# 노트북을 만진 순간 웹캠으로 사진을 찍어 저장한다. guard.ps1이 따로 띄워서 감시와 사이렌은 멈추지 않는다.
-param([string]$Topic, [switch]$SendPhoto, [int]$Count = 3)
+﻿# 노트북을 만진 순간 웹캠으로 사진을 찍어 휴대폰으로 보내고, 보낸 사진은 노트북에서 지운다.
+# guard.ps1이 따로 띄워서 감시와 사이렌은 멈추지 않는다.
+param([string]$Topic, [int]$Count = 3, [string]$Server = 'https://ntfy.sh')
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -17,7 +18,7 @@ function Wait-WinRT($Operation, [Type]$ResultType) {
 }
 
 function Send-Result([string]$Message, [string]$File) {
-    $url = "https://ntfy.sh/${Topic}?message=" + [Uri]::EscapeDataString($Message) +
+    $url = "$Server/${Topic}?message=" + [Uri]::EscapeDataString($Message) +
         '&title=' + [Uri]::EscapeDataString('노트북 지킴이')
     $body = New-Object byte[] 0
     if ($File) {
@@ -26,6 +27,21 @@ function Send-Result([string]$Message, [string]$File) {
     }
     $wc = New-Object Net.WebClient
     $null = $wc.UploadData($url, 'PUT', $body)
+}
+
+# 전송에 성공한 사진만 지운다. 인터넷이 끊겨 못 보낸 사진은 가장 최근 $Count장만 남긴다.
+function Send-Photos([string[]]$Files, [string]$Folder) {
+    $n = 0
+    foreach ($f in $Files) {
+        $n++
+        try {
+            Send-Result "만진 사람 사진 $n/$($Files.Count)" $f
+            Remove-Item -LiteralPath $f
+        } catch { }
+    }
+    Get-ChildItem -LiteralPath $Folder -Filter '*.jpg' |
+        Where-Object { $_.Name -match '^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_' } |
+        Sort-Object Name -Descending | Select-Object -Skip $Count | Remove-Item
 }
 
 $camera = $null; $photos = @(); $problem = ''
@@ -61,7 +77,6 @@ try {
 }
 
 try {
-    if (-not $photos) { Send-Result "사진을 찍지 못했어요. $problem" }
-    elseif ($SendPhoto) { Send-Result "사진 $($photos.Count)장을 찍었어요. 마지막 사진이에요." $photos[-1] }
-    else { Send-Result "사진 $($photos.Count)장을 노트북에 저장했어요." }
-} catch { }   # 인터넷이 끊겨도 사진은 노트북에 남는다
+    if ($photos) { Send-Photos $photos $folder }
+    else { Send-Result "사진을 찍지 못했어요. $problem" }
+} catch { }
