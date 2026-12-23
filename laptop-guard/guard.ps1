@@ -28,6 +28,7 @@ public static class Guard {
     struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO p);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
 
     public static uint LastInput() {
@@ -90,6 +91,13 @@ public static class Remote {
     }
 }
 '@
+
+# 화면 배율 기준을 창을 만들기 전에 고정한다. 그러지 않으면 battery.ps1의 UI 자동화가
+# 중간에 기준을 바꿔서 검은 덮개가 화면보다 작아질 수 있다.
+$null = [Guard]::SetProcessDPIAware()
+$graphics = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+$script:scale = $graphics.DpiX / 96
+$graphics.Dispose()
 
 function New-SirenStream {
     # 600~1500Hz를 오르내리는 2초짜리 사이렌 WAV를 메모리에 만든다.
@@ -191,7 +199,7 @@ function Start-Camera {
 
 function Add-Control($Form, [string]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Text) {
     $c = New-Object "System.Windows.Forms.$Type"
-    $c.SetBounds($X, $Y, $W, $H)
+    $c.SetBounds([int]($X * $script:scale), [int]($Y * $script:scale), [int]($W * $script:scale), [int]($H * $script:scale))
     $c.Text = $Text
     $Form.Controls.Add($c)
     return $c
@@ -200,7 +208,7 @@ function Add-Control($Form, [string]$Type, [int]$X, [int]$Y, [int]$W, [int]$H, [
 function New-Window([string]$Title, [int]$W, [int]$H) {
     $f = New-Object System.Windows.Forms.Form
     $f.Text = $Title
-    $f.ClientSize = New-Object System.Drawing.Size($W, $H)
+    $f.ClientSize = New-Object System.Drawing.Size([int]($W * $script:scale), [int]($H * $script:scale))
     $f.Font = New-Object System.Drawing.Font('Malgun Gothic', 10)
     $f.FormBorderStyle = 'FixedDialog'
     $f.MaximizeBox = $false; $f.MinimizeBox = $false
@@ -300,6 +308,7 @@ try {
             $cover.FormBorderStyle = 'None'
             $cover.StartPosition = 'Manual'
             $cover.Bounds = $screen.Bounds
+            $cover.WindowState = 'Maximized'   # 크기 계산이 어긋나도 그 모니터를 꽉 채운다
             $cover.BackColor = [System.Drawing.Color]::Black
             $cover.ShowInTaskbar = $false
             $cover.TopMost = $true
