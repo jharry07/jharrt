@@ -13,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 $script:server = 'https://ntfy.sh'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'battery.ps1')
+. (Join-Path $PSScriptRoot 'power.ps1')
 . (Join-Path $PSScriptRoot 'claude-setup.ps1')
 
 Add-Type -TypeDefinition @'
@@ -328,6 +329,7 @@ try {
         else { $e.Cancel = $true }
     })
 
+    $powerFile = Join-Path $env:LOCALAPPDATA 'laptop-guard-power.txt'
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 200
     $timer.Add_Tick({
@@ -375,9 +377,11 @@ try {
 
     try {
         [Guard]::KeepAwake($true)
+        # 감시하는 동안만 전원 모드를 '최고의 전력 효율성'으로 둔다(실패해도 감시는 시작)
+        $powerNote = if (Enable-PowerSaver $powerFile) { '전원 모드는 최고의 전력 효율성으로 바꿨어요.' } else { '전원 모드는 바꾸지 못했어요.' }
         [Remote]::Start("$script:server/$script:control")
         $timer.Start()
-        Send-AlertAsync "감시를 시작했어요. $batteryNote $claudeNote 아래 버튼으로 조작할 수 있어요." 3
+        Send-AlertAsync "감시를 시작했어요. $batteryNote $powerNote $claudeNote 아래 버튼으로 조작할 수 있어요." 3
         foreach ($cover in $covers) { $cover.Show() }
         if ($covers.Count) { $null = $guardForm.ShowDialog($covers[0]) }
         else { $null = $guardForm.ShowDialog() }
@@ -386,11 +390,12 @@ try {
         $player.Stop()
         foreach ($cover in $covers) { $cover.Dispose() }
         [Guard]::KeepAwake($false)
+        $powerNote = if (-not (Test-Path $powerFile)) { "" } elseif (Restore-PowerMode $powerFile) { '전원 모드도 원래대로 돌렸어요.' } else { '전원 모드를 되돌리지 못했어요. 설정에서 바꿔 주세요.' }
         if ($useClaude) { Remove-Item $activeFile -ErrorAction SilentlyContinue }
     }
     if ($script:unlocked) {
         $batteryNote = if (Set-BatteryLimit $false) { '배터리는 다시 100%까지 충전해요.' } else { '배터리 80% 제한을 풀지 못했어요. My gram에서 꺼 주세요.' }
-        $null = Send-Alert "비밀번호를 입력해 감시를 끝냈어요. 감지 횟수: $($script:state.Count). $batteryNote" 3
+        $null = Send-Alert "비밀번호를 입력해 감시를 끝냈어요. 감지 횟수: $($script:state.Count). $batteryNote $powerNote" 3
     }
 } catch {
     $null = [System.Windows.Forms.MessageBox]::Show("오류가 나서 감시가 중단됐습니다.`n$($_.Exception.Message)", '노트북 지킴이')
